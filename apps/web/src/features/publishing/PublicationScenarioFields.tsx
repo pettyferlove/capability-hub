@@ -158,7 +158,7 @@ export function PublicationScenarioFields({
         添加新场景
       </button>
       <small className={subtleStyles}>
-        新场景随本次发布交由平台审核者审核。通过后，名称和说明可供其他维护者复用。
+        新场景随本次发布交由平台审核者审核。通过后，名称和说明可供其他维护者复用。只想说明用途时，可改选「未分类」并填写检索关键词；只发给资产所属团队时由团队审核。
       </small>
     </fieldset>
   );
