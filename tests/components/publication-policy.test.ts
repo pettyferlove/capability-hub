@@ -4,7 +4,7 @@ import { afterEach, test } from 'node:test';
 import { createElement, useState } from 'react';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
-import type { Policy } from '@capability-hub/contracts';
+import type { Policy, PublicationDraftPolicy } from '@capability-hub/contracts';
 import { HubCtx, type HubState } from '../../apps/web/src/shared/context/HubContext.js';
 import { PublicationPolicyFields } from '../../apps/web/src/features/publishing/PublicationPolicyFields.js';
 import { ReviewerList } from '../../apps/web/src/features/review/ReviewerList.js';
@@ -102,6 +102,61 @@ test('场景读取失败显示具体错误，不能误导为尚未登记场景',
   );
   await waitFor(() => assert(screen.getByRole('alert').textContent?.includes('场景读取失败')));
   assert.equal(screen.queryByText('请管理员先在账号管理中登记场景。'), null);
+});
+
+test('提交前写明审核级别：团队内只引用已有场景按团队审核，平台原因合并列出', async (context) => {
+  const scenario = '00000000-0000-4000-8000-000000000003';
+  context.mock.method(globalThis, 'fetch', () =>
+    Promise.resolve(
+      Response.json([{ id: scenario, name: '发布检查', description: '', active: true }]),
+    ),
+  );
+  const team = 'group:' + teams[0].id;
+  const draft = (
+    category: PublicationDraftPolicy['category'],
+    audience: string[],
+    extra: Partial<PublicationDraftPolicy> = {},
+  ): PublicationDraftPolicy => ({
+    category,
+    scenario_ids: [],
+    distribution: { mode: 'approved_audience', audience },
+    ...extra,
+  });
+  const cases: [PublicationDraftPolicy, string][] = [
+    [draft('uncategorized', [team]), '团队审核：资产所属团队的审核者即可处理。'],
+    [
+      draft('scenario', [team], { scenario_ids: [scenario] }),
+      '团队审核：资产所属团队的审核者即可处理。',
+    ],
+    [draft('general', ['public']), '需平台审核：公开发布、通用分类。'],
+    [
+      draft('scenario', [team], { proposed_scenarios: [{ name: '上线检查', description: '' }] }),
+      '需平台审核：含待登记的新场景。',
+    ],
+    [
+      draft('uncategorized', [team, 'principal:00000000-0000-4000-8000-000000000004']),
+      '需平台审核：受众包含其他团队或指定成员。',
+    ],
+  ];
+  for (const [value, expected] of cases) {
+    const view = render(
+      createElement(
+        HubCtx.Provider,
+        { value: state },
+        createElement(PublicationPolicyFields, {
+          ownerGroupId: teams[0].id,
+          value,
+          onChange: () => {},
+        }),
+      ),
+    );
+    assert.equal(
+      screen.getByText(/^(团队审核|需平台审核)：/).textContent,
+      expected,
+      JSON.stringify(value),
+    );
+    view.unmount();
+  }
 });
 
 test('审核人名单超过四人才折叠，显示名与账号相同只写一次，无人可审时提示授权', async (context) => {

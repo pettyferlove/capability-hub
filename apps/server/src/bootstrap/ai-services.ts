@@ -500,10 +500,9 @@ export class HubAiServices {
         this.autoSubmit(id, 'feedback-triage', version.id, feedbackId);
       if (intake && (await submitFor(intake.requested_by))) return;
       const asset = await this.access.getAsset(version.asset_id);
-      const candidates = await this.identity.usersWithPermission(
-        'asset:maintain',
-        this.access.assetContext(asset),
-      );
+      const candidates = await this.identity.usersWithPermission('asset:maintain', [
+        [this.access.assetContext(asset)],
+      ]);
       for (const { id } of candidates)
         if (id !== intake?.requested_by && (await submitFor(id))) return;
     });

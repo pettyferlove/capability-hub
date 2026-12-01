@@ -66,13 +66,13 @@ export class IdentityService {
   }
 
   /**
-   * 从匹配的用户与团队授权反查有效账号，按用户名排序；须在每个作用域都持有该权限，平台绑定覆盖
-   * 全部作用域，未传作用域时只认平台绑定。记录含口令哈希，只能取所需字段；使用所选身份前仍须
-   * 按目标复查权限。
+   * 从匹配的用户与团队授权反查有效账号，按用户名排序；`alternatives` 中任一组作用域都持有该权限
+   * 即入选，平台绑定覆盖全部作用域。记录含口令哈希，只能取所需字段；使用所选身份前仍须按目标
+   * 复查权限。
    */
   async usersWithPermission(
     permission: string,
-    ...scopes: Parameters<typeof bindingMatchesScope>[1][]
+    alternatives: readonly (readonly Parameters<typeof bindingMatchesScope>[1][])[],
   ) {
     return this.store.tx(async () => {
       const roles = new Set(
@@ -91,7 +91,7 @@ export class IdentityService {
       const memberships = (await this.store.all('memberships')).filter(({ group_id }) =>
         groups.has(group_id),
       );
-      const holders = (scopes.length ? scopes : [{}]).map((scope) => {
+      const holders = (scope: Parameters<typeof bindingMatchesScope>[1]) => {
         const grantees = new Set<string>();
         const automaticTeams = new Map<string, string>();
         for (const binding of bindings) {
@@ -103,9 +103,10 @@ export class IdentityService {
           if (grantees.has(group_id) || automaticTeams.get(user_id) === group_id)
             grantees.add(user_id);
         return grantees;
-      });
+      };
+      const required = alternatives.map((scopes) => scopes.map(holders));
       return users
-        .filter((user) => holders.every((grantees) => grantees.has(user.id)))
+        .filter((user) => required.some((sets) => sets.every((grantees) => grantees.has(user.id))))
         .sort((a, b) => a.username.localeCompare(b.username, 'en'));
     });
   }

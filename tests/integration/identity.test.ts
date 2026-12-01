@@ -540,7 +540,9 @@ test('目录部门启停即时约束自动维护授权，不误伤独立手工�
   const canMaintain = async () =>
     has(await fixture.hub.identity.principal(user.id), 'asset:maintain', scope);
   const candidates = async () =>
-    (await fixture.hub.identity.usersWithPermission('asset:maintain', scope)).map(({ id }) => id);
+    (await fixture.hub.identity.usersWithPermission('asset:maintain', [[scope]])).map(
+      ({ id }) => id,
+    );
   assert.equal(await canMaintain(), false);
   assert(!(await candidates()).includes(user.id));
   await auth.login('member', testPassword, 'test', 'ldap');

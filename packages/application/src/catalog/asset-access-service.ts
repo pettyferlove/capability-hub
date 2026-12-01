@@ -13,6 +13,8 @@ import { fail, HubError, notFound } from '@capability-hub/domain/errors';
 import { has } from '@capability-hub/domain/rbac';
 import type { IdentityService } from '../identity/identity-service.js';
 
+type PermissionScope = NonNullable<Parameters<typeof has>[2]>;
+
 /** 决定审核范围的申请字段；已提交申请与提交前草稿共用。 */
 export interface ReviewTarget {
   category: Policy['category'];
@@ -147,12 +149,12 @@ export class AssetAccessService {
     this.identity.require(principal, 'source:manage', { team: s.owner_group_id, source: s.id });
   }
   /**
-   * 审查权限的作用域随请求范围扩大，返回的每个作用域都须持有 `review:decide`：通用类别、
-   * 新场景定义、公开/组织或跨组受众只认全局授权；场景类别须覆盖全部 `scenario_ids`；
-   * 其余按资产所属团队、来源或资产匹配。
-   * 网页 `features/review/review-scope.ts` 按同一规则生成提示，两处须同步修改。
+   * 审核分团队、平台两级，返回可选的作用域组，任一组的作用域都持有 `review:decide` 即可审核。
+   * 通用类别、新场景定义、公开、所有登录用户或含其他团队、指定成员的受众只认全局授权；其余按资产
+   * 所属团队、来源或资产匹配，场景类别另接受覆盖全部 `scenario_ids` 的场景授权。平台绑定匹配任何
+   * 作用域。网页 `features/review/review-scope.ts` 按同一规则生成提示，两处须同步修改。
    */
-  reviewScopes(target: ReviewTarget, a: AssetRecord): NonNullable<Parameters<typeof has>[2]>[] {
+  reviewScopes(target: ReviewTarget, a: AssetRecord): PermissionScope[][] {
     if (
       target.category === 'general' ||
       target.proposed ||
@@ -160,24 +162,25 @@ export class AssetAccessService {
       target.audience.includes('organization') ||
       target.audience.some((id) => id !== `group:${a.owner_group_id}`)
     )
-      return [{}];
-    if (target.category === 'scenario')
-      return target.scenario_ids.length
-        ? target.scenario_ids.map((scenario) => ({ scenario }))
-        : [{}];
-    return [this.assetContext(a)];
+      return [[{}]];
+    const team = [this.assetContext(a)];
+    return target.category === 'scenario' && target.scenario_ids.length
+      ? [team, target.scenario_ids.map((scenario) => ({ scenario }))]
+      : [team];
   }
-  /** 平台绑定匹配任何作用域，因此全局审核者同样通过逐场景检查。 */
+  /** `additionalPermission` 须与 `review:decide` 在同一作用域组内满足。 */
   async canReview(
     principal: Principal,
     request: PublicationRequestRecord,
     additionalPermission?: 'ai:execute',
   ) {
     const a = await this.getAsset(request.asset_id);
-    return this.reviewScopes(reviewTarget(request), a).every(
-      (scope) =>
-        has(principal, 'review:decide', scope) &&
-        (!additionalPermission || has(principal, additionalPermission, scope)),
+    return this.reviewScopes(reviewTarget(request), a).some((scopes) =>
+      scopes.every(
+        (scope) =>
+          has(principal, 'review:decide', scope) &&
+          (!additionalPermission || has(principal, additionalPermission, scope)),
+      ),
     );
   }
   /**
@@ -187,7 +190,7 @@ export class AssetAccessService {
   async reviewers(target: ReviewTarget, a: AssetRecord, excluded: readonly string[]) {
     const users = await this.identity.usersWithPermission(
       'review:decide',
-      ...this.reviewScopes(target, a),
+      this.reviewScopes(target, a),
     );
     return users
       .filter(({ id }) => !excluded.includes(id))

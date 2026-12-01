@@ -5,6 +5,7 @@ import type { PublicationDecisionCommand } from '@capability-hub/application';
 import { publicationDecisionRequestSchema } from '@capability-hub/contracts';
 import type { PublicationDraftPolicy, ScenarioDefinition } from '@capability-hub/contracts';
 import { HubError } from '@capability-hub/domain/errors';
+import type { Principal } from '@capability-hub/domain/identity';
 import type {
   ManagementAssetListResponse,
   ManagementAssetResponse,
@@ -1300,6 +1301,51 @@ test('已有同名同说明的定义在提交时复用 ID，可由对应场景�
   assert.equal((await f.store.all('scenarios')).length, 1);
 });
 
+test('同队审核者可决定只引用已有场景的团队内申请，其他团队审核者、维护者和提交者不能', async (context) => {
+  const f = await createTestHub(context);
+  const intake = await receiveSkill(f);
+  const first = await f.hub.administration.createScenario(f.admin, { name: '发布检查' });
+  const second = await f.hub.administration.createScenario(f.admin, { name: '代码评审' });
+  const request = await f.hub.publications.submit(
+    f.admin,
+    { ...scenarioSubmission(intake, f.teamId, []), scenario_ids: [first.id, second.id] },
+    randomUUID(),
+  );
+  const elsewhere = await f.hub.administration.createGroup(f.admin, { name: '运维团队' });
+  const member = async (username: string, key: 'reviewer' | 'maintainer', team: string) => {
+    const role = (await f.store.find('roles', 'key', key))!;
+    const user = await f.hub.administration.createUser(f.admin, {
+      username,
+      display_name: username,
+      password: testPassword,
+      group_ids: [f.teamId],
+    });
+    await f.hub.administration.grantRole(f.admin, {
+      principal_id: user.id,
+      role_id: role.id,
+      scope_type: 'team',
+      scope_id: team,
+    });
+    return f.hub.identity.principal(user.id);
+  };
+  const decide = (principal: Principal) =>
+    f.hub.publications.decide(principal, request.id, approval(request), '"1"', randomUUID());
+  await assert.rejects(
+    async () => decide(await member('outside-reviewer', 'reviewer', elsewhere.id)),
+    errorCode('FORBIDDEN'),
+  );
+  await assert.rejects(() => decide(f.admin), errorCode('SELF_REVIEW'));
+  const maintainer = await member('team-maintainer', 'maintainer', f.teamId);
+  assert.equal(
+    (await f.hub.publicationQueries.getReview(maintainer, request.id)).can_decide,
+    false,
+  );
+  assert.equal(
+    (await decide(await member('team-reviewer', 'reviewer', f.teamId))).state,
+    'approved',
+  );
+});
+
 test('并发批准复用相同定义；同名异义失败时整份申请不发布', async (context) => {
   const f = await createTestHub(context);
   const requests = [];
@@ -1637,7 +1683,7 @@ test('团队审核者只能审查自己有权审核的申请版本，不能借�
   );
 });
 
-test('审核范围提示与实际审核授权一致，团队、来源和资产范围的审核者只能审核所属团队内部的未分类申请', async (context) => {
+test('审核分团队与平台两级：团队内申请只引用已有场景也由团队审核，旧场景授权仍须覆盖全部所选场景', async (context) => {
   const f = await createTestHub(context);
   const team = 'group:' + f.teamId;
   const intake = await receiveSkill(f);
@@ -1653,9 +1699,10 @@ test('审核范围提示与实际审核授权一致，团队、来源和资产�
   const reviewer = async (
     scope_type: 'team' | 'source' | 'asset' | 'scenario',
     scope_id: string,
+    username = `${scope_type}-reviewer`,
   ) => {
     const user = await f.hub.administration.createUser(f.admin, {
-      username: `${scope_type}-reviewer`,
+      username,
       display_name: `${scope_type} 审核者`,
       password: testPassword,
       group_ids: [],
@@ -1674,17 +1721,19 @@ test('审核范围提示与实际审核授权一致，团队、来源和资产�
     await reviewer('asset', asset.id),
   ];
   const scenarioReviewer = await reviewer('scenario', covered.id);
+  const elsewhere = await f.hub.administration.createGroup(f.admin, { name: '运维团队' });
+  const outsider = await reviewer('team', elsewhere.id, 'outside-reviewer');
   const audience = (...ids: string[]) => ({ mode: 'approved_audience' as const, audience: ids });
   const cases: (PublicationDraftPolicy & { kind: ReviewScope['kind'] })[] = [
     { kind: 'team', category: 'uncategorized', scenario_ids: [], distribution: audience(team) },
     {
-      kind: 'scenario',
+      kind: 'team',
       category: 'scenario',
       scenario_ids: [covered.id],
       distribution: audience(team),
     },
     {
-      kind: 'scenario',
+      kind: 'team',
       category: 'scenario',
       scenario_ids: [covered.id, other.id],
       distribution: audience(team),
@@ -1724,9 +1773,12 @@ test('审核范围提示与实际审核授权一致，团队、来源和资产�
       assert.equal(await f.hub.assetAccess.canReview(principal, candidate), kind === 'team', label);
     assert.equal(
       await f.hub.assetAccess.canReview(scenarioReviewer, candidate),
-      kind === 'scenario' && policy.scenario_ids.every((id) => id === covered.id),
+      kind === 'team' &&
+        policy.category === 'scenario' &&
+        policy.scenario_ids.every((id) => id === covered.id),
       label,
     );
+    assert.equal(await f.hub.assetAccess.canReview(outsider, candidate), false, label);
     assert(await f.hub.assetAccess.canReview(f.reviewer, candidate), label);
   }
 });
