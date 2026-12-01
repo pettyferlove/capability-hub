@@ -86,7 +86,7 @@ export function registerBusinessOperations(
     const resultSchema = businessResult.extend({ assessment: reportSchema });
     registry.register({
       id: kind,
-      version: kind === 'resource-audit' ? '9' : '4',
+      version: kind === 'resource-audit' ? '10' : '5',
       title: kind === 'resource-audit' ? '资源审计' : '反馈研判',
       description: '自主查阅固定版本证据，形成可追溯建议并等待人工确认。',
       input,
@@ -158,6 +158,7 @@ export function registerBusinessOperations(
                     accept: (report) => validateCitations(report.findings, readRanges),
                   },
                   assessmentSchema,
+                  'citation-range',
                 ),
               );
               if (kind === 'resource-audit') {

@@ -1060,18 +1060,33 @@ test('单行超过读取上限时明确返回不可读，不让调查停在同�
   assert(result.unavailable);
 });
 
-test('模型伪造未读取文件的引用时任务失败，不生成可采纳报告', async (t) => {
+test('报告引用不可读脚本的行时只纠正报告，保留已核实的发现并等待人工确认', async (t) => {
+  const path = 'scripts/bundle.mjs';
+  const turns = [
+    { name: 'read_file', input: { path: 'SKILL.md' } },
+    { name: 'scan_findings', input: {} },
+    { name: 'read_file', input: { path, start_line: 1, lines: 1 } },
+  ];
+  const limitation = '脚本不可读，扫描告警尚待核实。';
+  const rejected = {
+    ...assessment,
+    findings: [
+      ...assessment.findings,
+      {
+        ...assessment.findings[0],
+        title: '脚本的扫描告警',
+        evidence: [{ path, start_line: 1, end_line: 1 }],
+      },
+    ],
+  };
   const provider = await fixture('openai', 'tools', false, {
-    ...script,
-    json: JSON.stringify({
-      ...assessment,
-      findings: [
-        {
-          ...assessment.findings[0],
-          evidence: [{ path: 'secret.txt', start_line: 1, end_line: 2 }],
-        },
-      ],
-    }),
+    turns,
+    text: `${script.text}${limitation}`,
+    json: [
+      JSON.stringify(rejected),
+      JSON.stringify({ ...assessment, limitations: [limitation] }),
+      suggestionJson,
+    ],
   });
   t.after(provider.close);
   const previous = process.env.AI_FIXTURE_KEY;
@@ -1081,20 +1096,152 @@ test('模型伪造未读取文件的引用时任务失败，不生成可采纳�
     else process.env.AI_FIXTURE_KEY = previous;
   });
   const f = await createTestHub(t, { ai: frameworkConfig(provider.url) });
-  await receiveSkill(f);
-  const failed = await run(f);
-  assert.equal(failed.status, 'failed');
-  assert.equal(failed.payload.error?.code, 'AI_OUTPUT_INVALID');
-  assert.equal((await f.hub.ai.runtime.view(failed.id)).interactions.length, 0);
-  const calls = await f.hub.ai.runtime.store.list('ai_calls', {
-    execution_id: failed.id,
-    limit: 50,
+  const bytes = Buffer.alloc(512_001, ' ');
+  bytes.write('const secret = "example-only-not-a-real-credential";\n');
+  await receiveSkill(f, {
+    files: [
+      { path: 'SKILL.md', bytes: skillDocument('sample-skill'), executable: false },
+      { path, bytes, executable: true },
+    ],
   });
-  const rejected = calls.filter((call) => call.payload.output_check?.status === 'rejected');
-  assert.deepEqual(
-    rejected.map(({ payload }) => [payload.diagnostics.step?.id, payload.output_check?.rule]),
-    [['assessment', 'citation-range']],
-  );
+  const waiting = await run(f);
+  assert.equal(waiting.status, 'waiting_input', JSON.stringify(waiting.payload.error));
+  assert.equal(waiting.payload.usage.tools, turns.length);
+  const view = await f.hub.ai.runtime.view(waiting.id);
+  const artifact = view.artifacts.find((item) => item.payload.name === 'assessment');
+  assert(artifact);
+  const content = artifact.payload.content;
+  assert(content && typeof content === 'object' && !Array.isArray(content));
+  const report = content.assessment;
+  assert(report && typeof report === 'object' && !Array.isArray(report));
+  assert.deepEqual(report.findings, assessment.findings);
+  assert(Array.isArray(report.limitations) && report.limitations.includes(limitation));
+  assert.deepEqual(report.publication_suggestion, publicationSuggestion);
+});
+
+test('报告用完一次纠正后仍引用未读行则失败，不生成可采纳报告', async (t) => {
+  const invalid = JSON.stringify({
+    ...assessment,
+    findings: [
+      {
+        ...assessment.findings[0],
+        evidence: [{ path: 'secret.txt', start_line: 1, end_line: 2 }],
+      },
+    ],
+  });
+  const previous = process.env.AI_FIXTURE_KEY;
+  process.env.AI_FIXTURE_KEY = 'ai-fixture-key';
+  t.after(() => {
+    if (previous === undefined) delete process.env.AI_FIXTURE_KEY;
+    else process.env.AI_FIXTURE_KEY = previous;
+  });
+  for (const first of [invalid, { text: '{', stop: 'length' }] as const) {
+    const provider = await fixture('openai', 'tools', false, {
+      turns: [{ name: 'read_file', input: { path: 'SKILL.md' } }],
+      text: script.text,
+      json: [first, invalid, feedbackJson, suggestionJson],
+    });
+    t.after(provider.close);
+    const f = await createTestHub(t, { ai: frameworkConfig(provider.url) });
+    await receiveSkill(f);
+    const failed = await run(f);
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.payload.error?.code, 'AI_OUTPUT_INVALID');
+    const view = await f.hub.ai.runtime.view(failed.id);
+    assert.equal(view.interactions.length, 0);
+    assert.equal(view.artifacts.length, 0);
+    const calls = await f.hub.ai.runtime.store.list('ai_calls', {
+      execution_id: failed.id,
+      limit: 50,
+    });
+    const rejected = calls.filter((call) => call.payload.output_check?.status === 'rejected');
+    assert.equal(failed.payload.error.call_id, rejected.at(-1)?.id);
+    assert.deepEqual(
+      rejected.map(({ payload }) => [
+        payload.diagnostics.step?.id,
+        payload.output_check?.rule ?? payload.output_check?.reason,
+      ]),
+      [
+        ['assessment', typeof first === 'string' ? 'citation-range' : 'output_limit'],
+        ['repair-output', 'citation-range'],
+      ],
+    );
+  }
+});
+
+test('反馈研判和审核简报引用未读行时同样纠正一次报告', async (t) => {
+  const previous = process.env.AI_FIXTURE_KEY;
+  process.env.AI_FIXTURE_KEY = 'ai-fixture-key';
+  t.after(() => {
+    if (previous === undefined) delete process.env.AI_FIXTURE_KEY;
+    else process.env.AI_FIXTURE_KEY = previous;
+  });
+  const unread = {
+    ...assessment,
+    findings: [
+      {
+        ...assessment.findings[0],
+        evidence: [{ path: 'secret.txt', start_line: 1, end_line: 2 }],
+      },
+    ],
+  };
+  for (const [tool, extra, status] of [
+    ['read_feedback', {}, 'waiting_input'],
+    ['review_warnings', { warning_questions: [] }, 'succeeded'],
+  ] as const) {
+    const provider = await fixture('openai', 'tools', false, {
+      turns: [
+        { name: 'read_file', input: { path: 'SKILL.md' } },
+        { name: tool, input: {} },
+      ],
+      text: script.text,
+      json: [JSON.stringify({ ...unread, ...extra }), JSON.stringify({ ...assessment, ...extra })],
+    });
+    t.after(provider.close);
+    const f = await createTestHub(t);
+    const ai = frameworkConfig(provider.url);
+    if (tool === 'read_feedback') {
+      const { intake } = await publishSkill(f);
+      Object.assign(f.hub.ai.runtime.config, ai);
+      await f.hub.feedback.report(
+        f.admin,
+        assetFeedbackRequestSchema.parse({
+          version_id: intake.version_id,
+          idempotency_key: randomUUID(),
+          consent: true,
+          kind: 'defect',
+          title: '异常输入',
+          scenario: '空数据',
+          expected: '提示',
+          actual: '失败',
+        }),
+      );
+    } else {
+      const request = await submitPublication(f, await receiveSkill(f));
+      Object.assign(f.hub.ai.runtime.config, ai);
+      await f.hub.ai.runtime.submit(f.reviewer.id, 'publication-review', {
+        publication_request_id: request.id,
+      });
+    }
+    const execution = await run(f);
+    assert.equal(execution.status, status, JSON.stringify(execution.payload.error));
+    const calls = await f.hub.ai.runtime.store.list('ai_calls', {
+      execution_id: execution.id,
+      limit: 50,
+    });
+    assert.deepEqual(
+      calls
+        .filter(({ payload }) => payload.diagnostics.step?.id !== 'investigate')
+        .map(({ payload }) => [
+          payload.diagnostics.step?.id,
+          payload.output_check?.rule ?? payload.output_check?.status,
+        ]),
+      [
+        ['assessment', 'citation-range'],
+        ['repair-output', 'accepted'],
+      ],
+    );
+  }
 });
 
 test('分页读取的相邻区间可连续引用，跨越未读行的引用仍使任务失败', async (t) => {
@@ -1108,6 +1255,15 @@ test('分页读取的相邻区间可连续引用，跨越未读行的引用仍�
     [4, 'waiting_input'],
     [6, 'failed'],
   ] as const) {
+    const report = JSON.stringify({
+      ...assessment,
+      findings: [
+        {
+          ...assessment.findings[0],
+          evidence: [{ path: 'SKILL.md', start_line: 1, end_line: endLine }],
+        },
+      ],
+    });
     const provider = await fixture('openai', 'tools', false, {
       ...script,
       turns: script.turns.flatMap((turn) =>
@@ -1118,18 +1274,7 @@ test('分页读取的相邻区间可连续引用，跨越未读行的引用仍�
             }))
           : [turn],
       ),
-      json: [
-        JSON.stringify({
-          ...assessment,
-          findings: [
-            {
-              ...assessment.findings[0],
-              evidence: [{ path: 'SKILL.md', start_line: 1, end_line: endLine }],
-            },
-          ],
-        }),
-        suggestionJson,
-      ],
+      json: [report, status === 'failed' ? report : suggestionJson],
     });
     t.after(provider.close);
     const f = await createTestHub(t, { ai: frameworkConfig(provider.url) });

@@ -42,7 +42,7 @@ export interface AgentInvocation<T = { text: string }> {
   tools?: ToolsInput;
   memory?: boolean;
   max_steps?: number;
-  /** 验收本次最终响应；抛出 OutputRejectedError 会归到产生该结果的调用，不触发格式纠正。 */
+  /** 验收本次最终响应；抛出 OutputRejectedError 会归到产生该结果的调用，是否纠正见 structured 的 repairRule。 */
   accept?: (value: T) => void | Promise<void>;
 }
 
@@ -222,9 +222,11 @@ export class OperationContext {
   async agent(options: AgentInvocation): Promise<{ text: string }> {
     return this.invoke(options, (text) => ({ text }));
   }
+  /** 无工具、无记忆时，格式错误与规则等于 repairRule 的 OutputRejectedError 共用一次纠正。 */
   async structured<T extends z.ZodType>(
     options: AgentInvocation<z.infer<T>>,
     schema: T,
+    repairRule?: string,
   ): Promise<z.infer<T>> {
     const run = async (invocation: AgentInvocation<z.infer<T>>) => {
       const object = await this.invoke(
@@ -238,11 +240,10 @@ export class OperationContext {
     try {
       return await run(options);
     } catch (error) {
-      if (
-        !(error instanceof ReportFormatError) ||
-        options.memory ||
-        Object.keys(options.tools ?? {}).length
-      )
+      const format = error instanceof ReportFormatError;
+      const repairable =
+        format || (error instanceof OutputRejectedError && error.rule === repairRule);
+      if (!repairable || options.memory || Object.keys(options.tools ?? {}).length)
         throw aiFailure(error);
       return this.step(
         'repair-output',
@@ -252,9 +253,9 @@ export class OperationContext {
             instructions:
               options.instructions +
               '\n请仅根据本次资料和 Schema 修正输出，不补造证据。' +
-              error.hint,
+              (format ? error.hint : error.message),
           }),
-        error.reason,
+        format ? error.reason : undefined,
       );
     }
   }

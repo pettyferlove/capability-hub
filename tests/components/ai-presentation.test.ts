@@ -1067,11 +1067,11 @@ test('研判阶段由步骤与人工交互推断，只进不退，中断时停�
   }
 });
 
-test('发布建议和格式修复进行时优先展示报告动作', () => {
+test('发布建议和报告纠正进行时优先展示报告动作', () => {
   const view = executionView({ operation_id: 'resource-audit', status: 'running' });
   for (const [step, label] of [
     ['publication-suggestion', '整理发布建议'],
-    ['repair-output', '重新整理报告格式'],
+    ['repair-output', '重新整理报告'],
   ]) {
     view.activity = [
       activityEvent(1, 'tool.completed', { tool_id: 'read-file', invocation_id: 'read' }),

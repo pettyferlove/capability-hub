@@ -93,7 +93,7 @@ export function registerPublicationReview(
   const id = 'publication-review';
   registry.register({
     id,
-    version: '2',
+    version: '3',
     title: '发布审核助手',
     description: '核对本次申请的分发变化、资源声明与扫描告警，为审核员生成只读简报。',
     input,
@@ -223,6 +223,7 @@ export function registerPublicationReview(
                   },
                 },
                 assessment,
+                'citation-range',
               ),
             );
             if (review.asset.kind === 'mcp') {
