@@ -42,8 +42,6 @@ export const directoryListStyles =
 export const directoryEmptyStyles =
   'flex min-h-32 flex-1 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-line bg-page px-4 py-5 text-center text-body leading-relaxed';
 
-export const directoryFooterStyles = 'mt-auto min-h-10 border-t border-line pt-3';
-
 export const roleGridStyles =
   'grid grid-cols-[repeat(2,_minmax(0,_1fr))] gap-3 max-[600px]:grid-cols-[minmax(0,_1fr)]';
 

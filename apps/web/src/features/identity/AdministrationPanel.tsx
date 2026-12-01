@@ -11,7 +11,7 @@ import { Message } from '../../shared/components/Message.js';
 import { Overlay } from '../../shared/components/Overlay.js';
 import { ListSkeleton } from '../../shared/components/Skeleton.js';
 import { useHub } from '../../shared/context/HubContext.js';
-import { ArrowRight, Layers3, Plus, ShieldCheck } from '../../shared/icons/lucide.js';
+import { Layers3, Plus, ShieldCheck } from '../../shared/icons/lucide.js';
 import { cn } from '../../shared/styles/cn.js';
 import {
   btnStyles,
@@ -39,7 +39,6 @@ import {
 import {
   directoryCardStyles,
   directoryEmptyStyles,
-  directoryFooterStyles,
   directoryHeaderStyles,
   directoryIconStyles,
   directoryListStyles,
@@ -157,7 +156,7 @@ export function AdministrationPanel({
                     <span className={countPillStyles}>{scenarioList.length}</span>
                   )}
                 </h2>
-                <p className="mt-1 text-caption text-muted-ink">按业务划分资产的审核范围</p>
+                <p className="mt-1 text-caption text-muted-ink">按业务归类资产，便于发现和检索</p>
               </div>
             </div>
             <button
@@ -177,7 +176,7 @@ export function AdministrationPanel({
             <div className={directoryEmptyStyles}>
               <Layers3 size={24} className="text-muted-ink" aria-hidden="true" />
               <p className="font-medium text-ink">还没有业务场景</p>
-              <p className="text-muted-ink">从一个业务开始，为资产设置清晰的审核范围。</p>
+              <p className="text-muted-ink">登记常用业务后，维护者发布时可直接选用。</p>
             </div>
           ) : (
             <ul className={directoryListStyles} aria-label="业务场景列表">
@@ -232,17 +231,6 @@ export function AdministrationPanel({
               ))}
             </ul>
           )}
-          <div
-            className={cn(
-              directoryFooterStyles,
-              'flex items-center gap-2 text-caption text-muted-ink',
-            )}
-          >
-            <ShieldCheck size={16} className="shrink-0" aria-hidden="true" />
-            <a href="/account?tab=roles" className={textBtnStyles}>
-              前往角色授权配置场景审核权限 <ArrowRight size={15} aria-hidden="true" />
-            </a>
-          </div>
         </section>
       ) : view === 'roles' ? (
         <section className={panelStyles}>
