@@ -139,6 +139,7 @@ test('同时同步两个仓库时，每个仓库保留自己的进度、目标�
   const alpha = deferred<Response>();
   const sources = [source('alpha'), source('beta')];
   context.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path.includes('/reviewer-preview')) return Response.json({ items: [] });
     if (path === '/api/sources') return Response.json(sources);
     if (path === '/api/sources/alpha/sync') return Response.json({ job_id: 'a' });
     if (path === '/api/sources/beta/sync') return Response.json({ job_id: 'b' });

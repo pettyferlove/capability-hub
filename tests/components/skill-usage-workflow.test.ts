@@ -539,6 +539,7 @@ test('接收记录隐藏自动 Git 标签，详情缩写且保留完整快照标
   assert(screen.getByText('1.2.3'));
   view.unmount();
   context.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path.includes('/reviewer-preview')) return Response.json({ items: [] });
     if (path === '/api/scenarios') return Response.json([]);
     assert.fail('Unexpected fetch: ' + path);
   });
@@ -1148,6 +1149,7 @@ test('提交审核沿用已展示基线，成功后链接新申请', async (cont
   const next = await receiveSkill(f, { assetId: first.intake.asset_id, version: '1.0.1' });
   let submitted: Record<string, unknown> | undefined;
   context.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    if (path.includes('/reviewer-preview')) return Response.json({ items: [] });
     if (path === '/api/scenarios') return Response.json([]);
     if (path === '/api/publication-requests') {
       submitted = JSON.parse(String(options.body)) as Record<string, unknown>;
@@ -1187,6 +1189,7 @@ test('采纳结果仅填同版本草稿，保留先前输入，显式替换后�
   };
   let submitted: Record<string, unknown> | undefined;
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    if (path.includes('/reviewer-preview')) return Response.json({ items: [] });
     if (path === '/api/scenarios') return Response.json([]);
     assert.equal(path, '/api/publication-requests');
     submitted = JSON.parse(String(options.body)) as Record<string, unknown>;
@@ -1262,6 +1265,7 @@ test('维护者可将 AI 新场景改为已有条目，再补充自己的定义�
   };
   let submitted: Record<string, unknown> | undefined;
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    if (path.includes('/reviewer-preview')) return Response.json({ items: [] });
     if (path === '/api/scenarios') return Response.json([existing]);
     assert.equal(path, '/api/publication-requests');
     submitted = JSON.parse(String(options.body)) as Record<string, unknown>;
@@ -1318,6 +1322,7 @@ test('场景建议过期只阻止分类回填，仍可选用当前场景提交',
   };
   let submitted: Record<string, unknown> | undefined;
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    if (path.includes('/reviewer-preview')) return Response.json({ items: [] });
     if (path === '/api/scenarios') return Response.json([current]);
     assert.equal(path, '/api/publication-requests');
     submitted = JSON.parse(String(options.body)) as Record<string, unknown>;
@@ -1362,6 +1367,7 @@ test('手动使用分类建议时重新查询场景，不沿用已打开表单�
   const suggested = { id: randomUUID(), name: '代码评审', description: '', active: true };
   let scenarios = [selected, suggested];
   t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path.includes('/reviewer-preview')) return Response.json({ items: [] });
     assert.equal(path, '/api/scenarios');
     return Response.json(scenarios);
   });

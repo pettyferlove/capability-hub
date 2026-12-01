@@ -1,5 +1,6 @@
 import {
   nominateAssetRequestSchema,
+  reviewerPreviewQuerySchema,
   submitPublicationRequestSchema,
   publicationDecisionRequestSchema,
 } from '@capability-hub/contracts';
@@ -58,6 +59,22 @@ export function registerPublicationRoutes(app: Express, { hub }: HttpContext): v
         await hub.publicationQueries.getReview(res.locals.principal, String(req.params.id)),
       );
     }),
+  );
+  app.get(
+    '/api/publication-requests/:id/reviewers',
+    send(async (req, res) =>
+      hub.publicationQueries.listReviewers(res.locals.principal, String(req.params.id)),
+    ),
+  );
+  app.get(
+    '/api/management/assets/:id/reviewer-preview',
+    send(async (req, res) =>
+      hub.publicationQueries.previewReviewers(
+        res.locals.principal,
+        String(req.params.id),
+        reviewerPreviewQuerySchema.parse(req.query),
+      ),
+    ),
   );
   app.post(
     '/api/publication-requests/:id/decision',

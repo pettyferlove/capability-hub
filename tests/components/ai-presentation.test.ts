@@ -370,6 +370,7 @@ test('发布申请一经提交即关闭新研判和采纳入口，重新打开�
     },
   ];
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    if (path.includes('/reviewer-preview')) return Response.json({ items: [] });
     if (path.startsWith('/api/intakes?'))
       return Response.json(await f.hub.intakeQueries.list(f.admin, {}));
     if (path === '/api/intakes/' + intake.id)
@@ -439,6 +440,7 @@ test('已发布记录仅在重新申请分发的草稿中开放新研判', async
     input: { version_id: intake.version_id },
   });
   t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path.includes('/reviewer-preview')) return Response.json({ items: [] });
     if (path.startsWith('/api/intakes?'))
       return Response.json(await f.hub.intakeQueries.list(f.admin, {}));
     if (path === '/api/intakes/' + intake.id)
@@ -1517,11 +1519,14 @@ test('待审页按身份展示工具，版本审计只出现在独立审核员�
       return Response.json({ default_profile: '', profiles: [] });
     if (path.startsWith('/api/ai/executions?'))
       return Response.json({ items: [], next_cursor: null });
+    if (path === `/api/publication-requests/${request.id}/reviewers`)
+      return Response.json(await f.hub.publicationQueries.listReviewers(f.admin, request.id));
     assert(path.startsWith('/api/management/versions/'));
     return new Response('审核证据');
   });
   const page = render(withHub(createElement(ReviewDetail, { request: own }), f.admin.id));
   assert(screen.getByText('等待另一位审核者'));
+  assert.equal((await screen.findByText(/^可审核：/)).textContent, '可审核：审核者（reviewer）');
   assert.equal(screen.queryByRole('complementary', { name: 'AI 资源审计' }), null);
   assert.equal(screen.queryByRole('button', { name: '生成审核简报' }), null);
   assert.equal(screen.queryByRole('button', { name: '审核决定' }), null);

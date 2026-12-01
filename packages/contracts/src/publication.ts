@@ -62,6 +62,53 @@ export const publicationDecisionRequestSchema = z
   .strict();
 
 /**
+ * 提交前预览审核人：参数对应发布申请中决定审核范围的字段，`scenario_id` 与 `audience` 可重复，
+ * 单个值按一项处理；`proposed=true` 表示将随申请提交新场景定义。分类、场景与受众沿用发布申请的
+ * 规则，拒绝未知参数。
+ */
+export const reviewerPreviewQuerySchema = z
+  .object({
+    category: assetCategorySchema,
+    scenario_id: z
+      .preprocess(
+        (value) => (typeof value === 'string' ? [value] : value),
+        z.array(uuidSchema).max(20),
+      )
+      .default([]),
+    proposed: z.enum(['true', 'false']).default('false'),
+    audience: z.preprocess(
+      (value) => (typeof value === 'string' ? [value] : value),
+      z.array(z.string()),
+    ),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const scenarios = value.scenario_id.length + (value.proposed === 'true' ? 1 : 0);
+    if (
+      (value.category === 'scenario') !== scenarios > 0 ||
+      new Set(value.scenario_id).size !== value.scenario_id.length
+    )
+      context.addIssue({
+        code: 'custom',
+        path: ['scenario_id'],
+        message: '场景分类需要至少一个场景，其他分类必须为空',
+      });
+    const distribution = { mode: 'approved_audience', audience: value.audience };
+    if (!distributionPolicySchema.safeParse(distribution).success)
+      context.addIssue({
+        code: 'custom',
+        path: ['audience'],
+        message: '受众为空、无效、重复，或公开、所有登录用户与其他受众混用',
+      });
+  })
+  .transform(({ category, scenario_id, proposed, audience }) => ({
+    category,
+    scenario_ids: scenario_id,
+    proposed: proposed === 'true',
+    audience,
+  }));
+
+/**
  * 提交时冻结的来源授权快照，出现在发布申请与已发布版本上。
  * 授权被撤销后申请随之失效，因此审核前会重新核对该快照。
  */

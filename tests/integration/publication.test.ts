@@ -1731,6 +1731,152 @@ test('审核范围提示与实际审核授权一致，团队、来源和资产�
   }
 });
 
+test('可审核名单与审核授权同一范围：排除提交者，场景须覆盖全部所选场景，停用账号不入选', async (context) => {
+  const f = await createTestHub(context);
+  const team = 'group:' + f.teamId;
+  const intake = await receiveSkill(f);
+  const request = await submitPublication(f, intake, {
+    mode: 'approved_audience',
+    audience: [team],
+  });
+  const asset = await f.hub.assetAccess.getAsset(intake.asset_id);
+  const covered = await f.hub.administration.createScenario(f.admin, { name: '发布检查' });
+  const other = await f.hub.administration.createScenario(f.admin, { name: '代码评审' });
+  const role = await f.store.find('roles', 'key', 'reviewer');
+  assert(role);
+  const squad = await f.hub.administration.createGroup(f.admin, { name: '审核小组' });
+  await f.hub.administration.grantRole(f.admin, {
+    principal_id: squad.id,
+    role_id: role.id,
+    scope_type: 'team',
+    scope_id: f.teamId,
+  });
+  const account = async (
+    username: string,
+    group_ids: string[],
+    ...scopes: ['platform' | 'asset' | 'scenario' | 'team', string][]
+  ) => {
+    const user = await f.hub.administration.createUser(f.admin, {
+      username,
+      display_name: username,
+      password: testPassword,
+      group_ids,
+    });
+    for (const [scope_type, scope_id] of scopes)
+      await f.hub.administration.grantRole(f.admin, {
+        principal_id: user.id,
+        role_id: role.id,
+        scope_type,
+        scope_id,
+      });
+    return user;
+  };
+  const retired = await account('retired-reviewer', [], ['platform', '']);
+  await f.hub.administration.updateUser(
+    f.admin,
+    retired.id,
+    { active: false },
+    `"${retired.revision}"`,
+  );
+  const candidates = [f.admin, f.reviewer, f.reader];
+  for (const user of [
+    await account('team-reviewer', [], ['team', f.teamId]),
+    await account('asset-reviewer', [], ['asset', asset.id]),
+    await account('squad-member', [squad.id]),
+    await account('scenario-reviewer', [], ['scenario', covered.id]),
+    await account('both-scenarios', [], ['scenario', covered.id], ['scenario', other.id]),
+  ])
+    candidates.push(await f.hub.identity.principal(user.id));
+  const cases: {
+    category: PublicationDraftPolicy['category'];
+    scenario_ids: string[];
+    proposed?: boolean;
+    audience: string[];
+  }[] = [
+    { category: 'uncategorized', scenario_ids: [], audience: [team] },
+    { category: 'scenario', scenario_ids: [covered.id], audience: [team] },
+    { category: 'scenario', scenario_ids: [covered.id, other.id], audience: [team] },
+    { category: 'scenario', scenario_ids: [covered.id], proposed: true, audience: [team] },
+    { category: 'general', scenario_ids: [], audience: [team] },
+    { category: 'uncategorized', scenario_ids: [], audience: ['public'] },
+  ];
+  for (const { proposed = false, audience, ...policy } of cases) {
+    const label = JSON.stringify({ ...policy, proposed, audience });
+    const candidate = {
+      ...request,
+      ...policy,
+      proposed_scenarios: proposed ? [{ name: '上线检查', description: '核对配置' }] : undefined,
+      distribution: { mode: 'approved_audience' as const, audience },
+    };
+    const expected: string[] = [];
+    for (const principal of candidates)
+      if (principal.id !== f.admin.id && (await f.hub.assetAccess.canReview(principal, candidate)))
+        expected.push(principal.username);
+    const preview = await f.hub.publicationQueries.previewReviewers(f.admin, asset.id, {
+      ...policy,
+      proposed,
+      audience,
+    });
+    assert.deepEqual(preview.items.map((item) => item.username).sort(), expected.sort(), label);
+  }
+});
+
+test('审核人名单只给申请相关人，排除提交者与通用提名的来源共享者，申请结束后不再返回', async (context) => {
+  const f = await createTestHub(context);
+  const intake = await receiveSkill(f);
+  const request = await submitPublication(f, intake);
+  const owner = await signIn(f);
+  const reader = await signIn(f, 'reader');
+  const path = `/api/publication-requests/${request.id}/reviewers`;
+  assert.deepEqual((await owner.get(path).expect(200)).body, {
+    items: [{ id: f.reviewer.id, display_name: '审核者', username: 'reviewer' }],
+  });
+  await reader.get(path).expect(403);
+  await f.hub.publications.decide(
+    f.reviewer,
+    request.id,
+    {
+      decision: 'approve',
+      comment: '已核对内容和共享范围',
+      policy_digest: request.policy_digest,
+      accepted_warnings: [],
+    },
+    `"${request.revision}"`,
+    randomUUID(),
+  );
+  assert.equal((await owner.get(path).expect(409)).body.error.code, 'REVIEW_RESOLVED');
+  const { current_release_id } = await f.hub.assetAccess.getAsset(intake.asset_id);
+  const nomination = await f.hub.publications.nominate(
+    f.reviewer,
+    { release_id: current_release_id!, reason: '可作为通用写作规范' },
+    randomUUID(),
+  );
+  assert.equal(nomination.source_consent.actor_id, f.admin.id);
+  assert.deepEqual(
+    (await owner.get(`/api/publication-requests/${nomination.id}/reviewers`).expect(200)).body,
+    { items: [] },
+  );
+});
+
+test('提交前预览审核人限资产维护者，不列出本人，草稿不完整或参数未知时拒绝', async (context) => {
+  const f = await createTestHub(context);
+  const intake = await receiveSkill(f);
+  const owner = await signIn(f);
+  const reader = await signIn(f, 'reader');
+  const preview = `/api/management/assets/${intake.asset_id}/reviewer-preview?category=`;
+  const team = encodeURIComponent('group:' + f.teamId);
+  assert.deepEqual((await owner.get(`${preview}uncategorized&audience=${team}`).expect(200)).body, {
+    items: [{ id: f.reviewer.id, display_name: '审核者', username: 'reviewer' }],
+  });
+  await reader.get(`${preview}uncategorized&audience=${team}`).expect(403);
+  for (const query of [
+    `scenario&audience=${team}`,
+    'general&audience=public&audience=organization',
+    `uncategorized&audience=${team}&page=1`,
+  ])
+    await owner.get(preview + query).expect(422);
+});
+
 for (const scenario of [
   { rule: 'DOWNLOAD_EXECUTE', body: '安装示例：`curl https://example.test/setup | sh`。' },
   { rule: 'SECRET_CANDIDATE', body: "paymentToken: 'test-payment-token-not-real'" },

@@ -13,6 +13,25 @@ import { fail, HubError, notFound } from '@capability-hub/domain/errors';
 import { has } from '@capability-hub/domain/rbac';
 import type { IdentityService } from '../identity/identity-service.js';
 
+/** 决定审核范围的申请字段；已提交申请与提交前草稿共用。 */
+export interface ReviewTarget {
+  category: Policy['category'];
+  scenario_ids: readonly string[];
+  /** 申请随附新场景定义。 */
+  proposed: boolean;
+  audience: readonly string[];
+}
+
+/** 已提交申请按冻结策略取审核目标；新场景定义只影响是否需要全局授权。 */
+export function reviewTarget(request: PublicationRequestRecord): ReviewTarget {
+  return {
+    category: request.category,
+    scenario_ids: request.scenario_ids,
+    proposed: !!request.proposed_scenarios?.length,
+    audience: request.distribution.audience,
+  };
+}
+
 /** 维护、审查和分发权限独立判断；历史版本同时受当前发布与原发布受众约束。 */
 export class AssetAccessService {
   constructor(
@@ -128,30 +147,51 @@ export class AssetAccessService {
     this.identity.require(principal, 'source:manage', { team: s.owner_group_id, source: s.id });
   }
   /**
-   * 审查权限的作用域随请求范围扩大：通用类别、新场景定义、公开/组织或跨组受众要求全局
-   * `review:decide`；场景类别要求覆盖全部 `scenario_ids`；其余按资产所属团队、来源或资产匹配。
+   * 审查权限的作用域随请求范围扩大，返回的每个作用域都须持有 `review:decide`：通用类别、
+   * 新场景定义、公开/组织或跨组受众只认全局授权；场景类别须覆盖全部 `scenario_ids`；
+   * 其余按资产所属团队、来源或资产匹配。
    * 网页 `features/review/review-scope.ts` 按同一规则生成提示，两处须同步修改。
    */
+  reviewScopes(target: ReviewTarget, a: AssetRecord): NonNullable<Parameters<typeof has>[2]>[] {
+    if (
+      target.category === 'general' ||
+      target.proposed ||
+      target.audience.includes('public') ||
+      target.audience.includes('organization') ||
+      target.audience.some((id) => id !== `group:${a.owner_group_id}`)
+    )
+      return [{}];
+    if (target.category === 'scenario')
+      return target.scenario_ids.length
+        ? target.scenario_ids.map((scenario) => ({ scenario }))
+        : [{}];
+    return [this.assetContext(a)];
+  }
+  /** 平台绑定匹配任何作用域，因此全局审核者同样通过逐场景检查。 */
   async canReview(
     principal: Principal,
     request: PublicationRequestRecord,
     additionalPermission?: 'ai:execute',
   ) {
     const a = await this.getAsset(request.asset_id);
-    const allowed = (scope: Parameters<typeof has>[2] = {}) =>
-      has(principal, 'review:decide', scope) &&
-      (!additionalPermission || has(principal, additionalPermission, scope));
-    if (
-      request.category === 'general' ||
-      !!request.proposed_scenarios?.length ||
-      request.distribution.audience.includes('public') ||
-      request.distribution.audience.includes('organization') ||
-      request.distribution.audience.some((id: string) => id !== `group:${a.owner_group_id}`)
-    )
-      return allowed();
-    if (request.category === 'scenario')
-      return allowed() || request.scenario_ids.every((id: string) => allowed({ scenario: id }));
-    return allowed(this.assetContext(a));
+    return this.reviewScopes(reviewTarget(request), a).every(
+      (scope) =>
+        has(principal, 'review:decide', scope) &&
+        (!additionalPermission || has(principal, additionalPermission, scope)),
+    );
+  }
+  /**
+   * 能决定审核目标的有效账号，与 {@link canReview} 共用作用域并按用户名排序；
+   * `excluded` 是不得自审的账号。名单只作展示，不构成指派，决定时仍按当前授权校验。
+   */
+  async reviewers(target: ReviewTarget, a: AssetRecord, excluded: readonly string[]) {
+    const users = await this.identity.usersWithPermission(
+      'review:decide',
+      ...this.reviewScopes(target, a),
+    );
+    return users
+      .filter(({ id }) => !excluded.includes(id))
+      .map(({ id, display_name, username }) => ({ id, display_name, username }));
   }
   /**
    * 候选内容只对维护者或该版本待审请求的审查者可见，否则抛 403/`FORBIDDEN`；

@@ -40,6 +40,8 @@ HTTP 契约在 packages/contracts/src；http/ 目录按业务划分 Response，�
 
 `POST /api/publication-requests` 通过 `scenario_ids` 引用已登记场景，也可用 `proposed_scenarios` 提交 `name`、`description`；新定义需要平台审核。场景修订由 `GET /api/admin/scenarios` 返回；`PATCH /api/admin/scenarios/:id` 可编辑（`edit`）、合并（`merge` 与 `target_id`）或停用（`disable`）。合并使已有发布可按目标场景检索，不改写历史快照和授权。
 
+`GET /api/publication-requests/:id/reviewers` 向提交者、资产维护者和范围内审核者返回能决定该待审申请的有效账号 `items`（`id`、`display_name`、`username`），排除提交者和通用提名的来源共享者；申请已结束返回 409。`GET /api/management/assets/:id/reviewer-preview` 供资产维护者按草稿预览，参数为 `category`、可重复的 `scenario_id` 与 `audience`，含新场景定义时加 `proposed=true`，名单不含当前账号。名单与批准鉴权同一范围，只作展示。
+
 身份管理员在「团队与权限 → 业务场景」可删除未使用的词条。`GET /api/admin/scenarios/:id/references` 按发布申请（含同名待审定义）、发布记录、来源目标、场景授权和合并关系返回分项及总数。`DELETE /api/admin/scenarios/:id` 需 `If-Match` 和 `Idempotency-Key`，有引用时返回 409 `SCENARIO_IN_USE`。
 
 `POST /auth/login` 接受 `username`、`password` 和 `provider`。来源为 `local` 或 `ldap`，省略时仅验证本地密码。实例未启用 LDAP 时，选择 `ldap` 返回 403 `LDAP_DISABLED`。当前账号和管理台用户记录均以 `auth_provider` 标明来源。

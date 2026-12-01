@@ -60,6 +60,7 @@ import { IntakeScan } from './IntakeScan.js';
 import { IntakeEvaluation } from './IntakeEvaluation.js';
 import { KeywordField } from '../../shared/components/KeywordField.js';
 import { SkillApiKeyField } from '../../shared/components/SkillApiKeyField.js';
+import { ReviewerList } from '../review/ReviewerList.js';
 
 function draftPolicy(intake: IntakeResponse): PublicationDraftPolicy {
   const previous = intake.publication;
@@ -97,6 +98,32 @@ function classificationChanged(before: PublicationDraftPolicy, after: Publicatio
     before.scenario_ids !== after.scenario_ids ||
     before.proposed_scenarios !== after.proposed_scenarios
   );
+}
+
+/** 草稿完整时返回审核人预览地址；参数排序后，相同草稿得到相同地址。 */
+function reviewerPreviewPath(assetId: string, policy: PublicationDraftPolicy) {
+  const scenario = policy.category === 'scenario';
+  const proposed = scenario && !!policy.proposed_scenarios?.length;
+  if (
+    !policy.distribution.audience.length ||
+    (scenario && !policy.scenario_ids.length && !proposed)
+  )
+    return null;
+  const query = new URLSearchParams({ category: policy.category });
+  if (scenario) for (const id of [...policy.scenario_ids].sort()) query.append('scenario_id', id);
+  if (proposed) query.set('proposed', 'true');
+  for (const id of [...policy.distribution.audience].sort()) query.append('audience', id);
+  return `/api/management/assets/${encodeURIComponent(assetId)}/reviewer-preview?${query}`;
+}
+
+/** 首个地址立即请求；之后草稿稳定 300ms 再请求，连续勾选受众只发最后一次。 */
+function useSettledPath(path: string | null) {
+  const [settled, setSettled] = useState(path);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(path), path ? 300 : 0);
+    return () => clearTimeout(timer);
+  }, [path]);
+  return settled;
 }
 
 /**
@@ -174,6 +201,7 @@ export function IntakeDetail({
     !submitted &&
     i.publication?.state !== 'pending' &&
     !published;
+  const reviewerPreview = useSettledPath(editable ? reviewerPreviewPath(i.asset_id, value) : null);
   const [classificationCheck, setClassificationCheck] = useState<ClassificationCheck>();
   const handledCheck = useRef<ClassificationCheck>(undefined);
   const check =
@@ -669,6 +697,11 @@ export function IntakeDetail({
                     if (classificationChanged(value, next)) edited.current.category = true;
                     setValue(next);
                   }}
+                />
+                <ReviewerList
+                  path={reviewerPreview}
+                  keepPreviousData
+                  className="text-caption leading-[1.7] text-muted-ink"
                 />
               </section>
               <section className="flex min-w-0 flex-col gap-4" aria-label="内容说明">

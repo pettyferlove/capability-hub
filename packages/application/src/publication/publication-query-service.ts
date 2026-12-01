@@ -5,7 +5,18 @@ import { contentScanRuleset } from '@capability-hub/domain/content';
 import { fail, notFound } from '@capability-hub/domain/errors';
 import { has } from '@capability-hub/domain/rbac';
 import type { ApplicationContext } from '../shared/application-context.js';
-import type { AssetAccessService } from '../catalog/asset-access-service.js';
+import {
+  reviewTarget,
+  type AssetAccessService,
+  type ReviewTarget,
+} from '../catalog/asset-access-service.js';
+
+/** 不得审核该申请的账号：提交者，以及通用提名的来源共享者。 */
+function conflictedReviewers(request: PublicationRequestRecord) {
+  return request.nomination
+    ? [request.submitted_by, request.source_consent.actor_id]
+    : [request.submitted_by];
+}
 
 /**
  * 审核队列与审核详情的只读投影：视图附带 `context_valid`、`can_decide` 与文件级 diff，
@@ -46,10 +57,7 @@ export class PublicationQueryService {
     const source = await this.context.store.get('sources', request.policy_source_id);
     const scan = await this.context.store.get('scans', request.scan_run_id);
     const canReview = await this.assets.canReview(principal, request);
-    const independent =
-      canReview &&
-      request.submitted_by !== principal.id &&
-      (!request.nomination || request.source_consent.actor_id !== principal.id);
+    const independent = canReview && !conflictedReviewers(request).includes(principal.id);
     const available =
       !!source &&
       source.state !== 'blocked' &&
@@ -199,6 +207,39 @@ export class PublicationQueryService {
       const request = await this.context.store.get('requests', id);
       if (!request) notFound();
       return await this.describe(principal, request);
+    });
+  }
+  /**
+   * 待审申请可由哪些账号决定，可见范围同审核详情；名单排除不得自审的账号，
+   * 申请已结束时 409/`REVIEW_RESOLVED`。
+   */
+  async listReviewers(principal: Principal, id: string) {
+    return this.context.store.tx(async () => {
+      const request = await this.context.store.get('requests', id);
+      if (!request) notFound();
+      const asset = await this.assets.getAsset(request.asset_id);
+      if (
+        request.submitted_by !== principal.id &&
+        !this.assets.canMaintain(principal, asset) &&
+        !(await this.assets.canReview(principal, request))
+      )
+        fail(403, 'FORBIDDEN', '无审核权限');
+      if (request.state !== 'pending') fail(409, 'REVIEW_RESOLVED', '申请已处理或失效');
+      return {
+        items: await this.assets.reviewers(
+          reviewTarget(request),
+          asset,
+          conflictedReviewers(request),
+        ),
+      };
+    });
+  }
+  /** 提交前按草稿预览审核人，仅限资产维护者；当前账号即将成为提交者，不列入名单。 */
+  async previewReviewers(principal: Principal, assetId: string, draft: ReviewTarget) {
+    return this.context.store.tx(async () => {
+      const asset = await this.assets.getAsset(assetId);
+      this.assets.requireMaintenance(principal, asset);
+      return { items: await this.assets.reviewers(draft, asset, [principal.id]) };
     });
   }
 }

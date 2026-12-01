@@ -107,6 +107,7 @@ import { audienceChange, isInAudience } from './audience-change.js';
 import { reviewScope, type PlatformReviewReason } from './review-scope.js';
 import { ApiKeyBadge } from '../catalog/ApiKeyBadge.js';
 import { ScenarioSummary } from '../../shared/components/ScenarioSummary.js';
+import { ReviewerList } from './ReviewerList.js';
 
 /** 无权决定时说明所需的审核范围；需要平台审核时取 {@link reviewScope} 的首个原因。 */
 const reviewScopeNotices: Record<PlatformReviewReason | 'scenario' | 'team', string> = {
@@ -957,6 +958,9 @@ export function ReviewDetail({
                           : requiredReview.kind
                       ]}
               </p>
+              {!needsResubmission && (
+                <ReviewerList path={`/api/publication-requests/${r.id}/reviewers`} />
+              )}
               {needsResubmission && (
                 <p>
                   {submittedHere && canOpenIntake

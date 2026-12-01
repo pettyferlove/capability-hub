@@ -7,6 +7,7 @@ import { userEvent } from '@testing-library/user-event';
 import type { Policy } from '@capability-hub/contracts';
 import { HubCtx, type HubState } from '../../apps/web/src/shared/context/HubContext.js';
 import { PublicationPolicyFields } from '../../apps/web/src/features/publishing/PublicationPolicyFields.js';
+import { ReviewerList } from '../../apps/web/src/features/review/ReviewerList.js';
 
 afterEach(cleanup);
 
@@ -101,4 +102,38 @@ test('场景读取失败显示具体错误，不能误导为尚未登记场景',
   );
   await waitFor(() => assert(screen.getByRole('alert').textContent?.includes('场景读取失败')));
   assert.equal(screen.queryByText('请管理员先在账号管理中登记场景。'), null);
+});
+
+test('审核人名单超过四人才折叠，显示名与账号相同只写一次，无人可审时提示授权', async (context) => {
+  const people = [
+    { id: '1', display_name: '张三', username: 'zhangsan' },
+    { id: '2', display_name: 'lisi', username: 'lisi' },
+    { id: '3', display_name: '王五', username: 'wangwu' },
+    { id: '4', display_name: '赵六', username: 'zhaoliu' },
+    { id: '5', display_name: '钱七', username: 'qianqi' },
+  ];
+  context.mock.method(globalThis, 'fetch', (path: string) =>
+    Promise.resolve(Response.json({ items: people.slice(0, Number(path.split('count=')[1])) })),
+  );
+  const list = (count: number) =>
+    createElement(
+      HubCtx.Provider,
+      { value: state },
+      createElement(ReviewerList, { path: '/reviewers?count=' + count }),
+    );
+  const user = userEvent.setup();
+  const view = render(list(4));
+  assert.equal(
+    (await screen.findByText(/^可审核：/)).textContent,
+    '可审核：张三（zhangsan）、lisi、王五（wangwu）、赵六（zhaoliu）',
+  );
+  assert.equal(screen.queryByRole('button'), null);
+  view.rerender(list(5));
+  await user.click(await screen.findByRole('button', { name: '+2' }));
+  assert.equal(
+    screen.getByText(/^可审核：/).textContent,
+    '可审核：张三（zhangsan）、lisi、王五（wangwu）、赵六（zhaoliu）、钱七（qianqi）收起',
+  );
+  view.rerender(list(0));
+  assert(await screen.findByText('除你以外暂无可审核的账号，请联系平台管理员授予审核权限。'));
 });

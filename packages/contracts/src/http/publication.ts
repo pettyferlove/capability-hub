@@ -97,3 +97,15 @@ export type ReviewResponse = PublicationRequestResponse & {
   can_use_review_agent: boolean;
   diff: ChangeFileResponse[];
 };
+
+/** 能决定申请的有效账号；名单只作展示，不构成指派。 */
+export interface ReviewerResponse {
+  id: string;
+  display_name: string;
+  username: string;
+}
+
+/** 待审申请与提交前预览共用的审核人名单，按用户名排序，已排除不得自审的账号。 */
+export interface ReviewerListResponse {
+  items: ReviewerResponse[];
+}
