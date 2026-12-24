@@ -20,6 +20,8 @@ export interface GitSnapshot {
   commit: string;
   /** 拉取时使用的凭据修订号；调用方据此发现同步期间被换掉的凭据（409/`CREDENTIAL_CHANGED`）。 */
   credential_revision?: number;
+  /** 批量读取目标在固定提交中的指纹，包含文件模式；缺失的路径不在结果中。 */
+  fingerprints(paths: string[]): Promise<ReadonlyMap<string, string>>;
   /**
    * 读取提交内某个路径下的文件；单文件 ≤10 MiB、累计 ≤100 MiB、≤500 个文件，
    * 越界 413/`PACKAGE_LIMIT`，路径为空 422/`TARGET_MISSING`。

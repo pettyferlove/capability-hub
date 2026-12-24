@@ -6,7 +6,7 @@ import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { SourceSyncService } from '@capability-hub/application';
 import type { GitRepository } from '@capability-hub/application/ports';
-import { canonical, digest } from '@capability-hub/domain/canonical';
+import { canonical, digest, sha256 } from '@capability-hub/domain/canonical';
 import { HubError } from '@capability-hub/domain/errors';
 import { archive } from '@capability-hub/infrastructure/content';
 import { GitRepositoryAdapter } from '@capability-hub/infrastructure/git';
@@ -49,6 +49,10 @@ async function sources(context: TestContext) {
 
 const code = (expected: string) => (error: unknown) =>
   error instanceof HubError && error.code === expected;
+
+function fingerprintsFor(content: string) {
+  return async (paths: string[]) => new Map(paths.map((path) => [path, sha256(path + content)]));
+}
 
 async function syncSource(fixture: TestHub, sourceId: string) {
   const { job_id } = await fixture.sources.sync(fixture.admin, sourceId, randomUUID());
@@ -201,6 +205,7 @@ test('Git 来源认证恢复后，第一次重新同步即可接收目标', asyn
     if (!authenticated) throw new HubError(502, 'GIT_AUTH_ERROR', '来源认证失败');
     return {
       commit: '1'.repeat(40),
+      fingerprints: fingerprintsFor('fixed'),
       read: async () => [
         { path: 'SKILL.md', bytes: skillDocument('recovered-skill'), executable: false },
       ],
@@ -282,6 +287,7 @@ test('删除 Git 目标更新来源修订并使其他目标的待审申请失效
   );
   context.mock.method(f.hub.git, 'snapshot', async () => ({
     commit: 'a'.repeat(40),
+    fingerprints: fingerprintsFor('fixed'),
     read: async (path: string) => [
       { path: 'SKILL.md', bytes: skillDocument(path), executable: false },
     ],
@@ -350,6 +356,7 @@ test('同一轮询周期内再次修改 Git 来源也会按新修订同步', asy
   context.mock.method(Date, 'now', () => time);
   context.mock.method(fixture.hub.git, 'snapshot', async () => ({
     commit: 'a'.repeat(40),
+    fingerprints: fingerprintsFor('fixed'),
     read: async () => [
       { path: 'SKILL.md', bytes: skillDocument('polled-skill'), executable: false },
     ],
@@ -368,6 +375,144 @@ test('同一轮询周期内再次修改 Git 来源也会按新修订同步', asy
   }
 });
 
+test('多技能仓库只接收变化的目录，其他目标保留原待审申请和待提交记录', async (context) => {
+  const f = await sources(context);
+  const source = await f.sources.create(
+    f.admin,
+    {
+      repository_url: 'https://127.0.0.1/team/skills.git',
+      provider: 'generic-git',
+      branch: 'main',
+      owner_group_id: f.teamId,
+      targets: ['changed', 'pending', 'draft'].map((slug) => ({
+        slug,
+        kind: 'skill',
+        path: `skills/${slug}`,
+        category: 'uncategorized',
+        scenario_ids: [],
+        distribution: { mode: 'approved_audience', audience: ['group:' + f.teamId] },
+      })),
+    },
+    randomUUID(),
+  );
+  const content = new Map(source.targets.map(({ path }) => [path, '初始内容']));
+  let commit = 'a'.repeat(40);
+  context.mock.method(f.hub.git, 'snapshot', async () => ({
+    commit,
+    fingerprints: async () => new Map(Array.from(content, ([path, text]) => [path, sha256(text)])),
+    read: async (path: string) => {
+      const slug = path.slice('skills/'.length);
+      const text = content.get(path)!;
+      return [{ path: 'SKILL.md', bytes: skillDocument(slug, text), executable: false }];
+    },
+    close: () => Promise.resolve(),
+  }));
+  const first = await syncSource(f, source.id);
+  const original = new Map(first.result?.targets.map((target) => [target.binding_id, target]));
+  const pending = source.targets.find((target) => target.slug === 'pending')!;
+  const receipt = await f.hub.intakeQueries.getDetail(f.admin, original.get(pending.id)!.intake_id);
+  assert(receipt.version_id && receipt.scan_run_id);
+  const request = await submitPublication(f, {
+    ...receipt,
+    version_id: receipt.version_id,
+    scan_run_id: receipt.scan_run_id,
+  });
+
+  content.set('skills/changed', '新内容');
+  commit = 'b'.repeat(40);
+  const updated = await syncSource(f, source.id);
+  assert.equal(updated.result?.origin_commit, commit);
+  const results = new Map(updated.result.targets.map((target) => [target.binding_id, target]));
+  for (const { id, slug } of source.targets) {
+    const target = results.get(id);
+    assert(target);
+    assert.equal(target.state, 'ready');
+    if (slug === 'changed') {
+      assert.notEqual(target.intake_id, original.get(id)!.intake_id);
+      assert.notEqual(target.version_id, original.get(id)!.version_id);
+    } else {
+      assert.equal(target.reused, true);
+      assert.equal(target.intake_id, original.get(id)!.intake_id);
+    }
+  }
+  assert.equal((await f.hub.publicationQueries.getReview(f.reviewer, request.id)).can_decide, true);
+  commit = 'c'.repeat(40);
+  const unrelated = await syncSource(f, source.id);
+  assert.equal(unrelated.result?.targets.filter((t) => t.reused).length, 3);
+  assert.equal((await f.store.all('scans')).length, 4);
+  assert.equal((await f.store.all('intakes')).length, 4);
+  const drafts = await f.hub.intakeQueries.list(f.admin, { state: 'ready', q: 'draft' });
+  assert.equal(drafts.total, 1);
+  const duplicate = await f.hub.intakeQueries.list(f.admin, { state: 'ready', q: 'pending' });
+  assert.equal(duplicate.total, 0);
+
+  // 分支回退到已见过的提交，不能跳过中间发生过变化的目标。
+  content.set('skills/changed', '初始内容');
+  commit = 'a'.repeat(40);
+  const rollback = await syncSource(f, source.id);
+  const changed = source.targets.find((target) => target.slug === 'changed')!;
+  const restored = rollback.result?.targets.find((t) => t.binding_id === changed.id);
+  assert.equal(restored?.version_id, original.get(changed.id)!.version_id);
+  assert.notEqual(restored?.intake_id, original.get(changed.id)!.intake_id);
+  assert.equal((await f.store.all('scans')).length, 5);
+});
+
+test('旧 Git 接收在同一提交上补齐指纹，之后跨提交复用且保留原始出处', async (context) => {
+  const f = await sources(context);
+  const source = await f.create('legacy-skill', '.');
+  let commit = 'a'.repeat(40);
+  context.mock.method(f.hub.git, 'snapshot', async () => ({
+    commit,
+    fingerprints: fingerprintsFor('fixed'),
+    read: async () => [
+      { path: 'SKILL.md', bytes: skillDocument('legacy-skill'), executable: false },
+    ],
+    close: () => Promise.resolve(),
+  }));
+  const original = await syncedIntake(f, source.id);
+  const legacy = (await f.store.get('intakes', original.id))!;
+  delete legacy.git_fingerprint;
+  await f.store.put('intakes', legacy);
+  assert.equal((await syncedIntake(f, source.id)).id, original.id);
+  commit = 'b'.repeat(40);
+  const receipt = await syncedIntake(f, source.id);
+  assert.equal(receipt.id, original.id);
+  assert.equal(receipt.origin_commit, original.origin_commit);
+  assert.equal(receipt.scan_run_id, original.scan_run_id);
+});
+
+test('Git 目标被删除后不重复报错，按原内容恢复也重新接收', async (context) => {
+  const f = await sources(context);
+  const source = await f.create('restored-skill', 'skills/restored');
+  const assetId = source.targets[0].asset_id;
+  let commit = 'a'.repeat(40);
+  let missing = false;
+  context.mock.method(f.hub.git, 'snapshot', async () => ({
+    commit,
+    fingerprints: missing ? async () => new Map() : fingerprintsFor('fixed'),
+    read: async () => {
+      if (missing) throw new HubError(422, 'TARGET_MISSING', '目标不存在');
+      return [{ path: 'SKILL.md', bytes: skillDocument('restored-skill'), executable: false }];
+    },
+    close: () => Promise.resolve(),
+  }));
+  const original = await syncedIntake(f, source.id);
+  missing = true;
+  commit = 'b'.repeat(40);
+  const deleted = await syncSource(f, source.id);
+  assert.equal(deleted.result?.targets[0].error_code, 'TARGET_MISSING');
+  assert((await f.store.get('assets', assetId))?.source_missing_at);
+  commit = 'c'.repeat(40);
+  const repeated = await syncSource(f, source.id);
+  assert.equal(repeated.result?.targets[0].intake_id, deleted.result?.targets[0].intake_id);
+  missing = false;
+  commit = 'd'.repeat(40);
+  const restored = await syncedIntake(f, source.id);
+  assert.equal(restored.version_id, original.version_id);
+  assert.notEqual(restored.id, original.id);
+  assert.equal((await f.store.get('assets', assetId))?.source_missing_at, null);
+});
+
 test('无内容变化的 Git 轮询保留维护动态与待办状态', async (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-01T00:00:00Z') });
   const f = await sources(context);
@@ -376,6 +521,7 @@ test('无内容变化的 Git 轮询保留维护动态与待办状态', async (co
   let body = '原始内容';
   context.mock.method(f.hub.git, 'snapshot', async () => ({
     commit,
+    fingerprints: fingerprintsFor(body),
     read: async () => [
       { path: 'SKILL.md', bytes: skillDocument('unchanged-skill', body), executable: false },
     ],
@@ -464,6 +610,7 @@ test('Git 贡献者区分人工同步和系统轮询，后续同步不改写已�
   let commit = 'a'.repeat(40);
   context.mock.method(f.hub.git, 'snapshot', async () => ({
     commit,
+    fingerprints: fingerprintsFor(commit),
     read: async () => [
       { path: 'SKILL.md', bytes: skillDocument('attributed-skill', commit), executable: false },
     ],
@@ -519,6 +666,7 @@ for (const stage of ['读取目标', '保存扫描快照'] as const) {
     }
     context.mock.method(fixture.hub.git, 'snapshot', async () => ({
       commit: 'a'.repeat(40),
+      fingerprints: fingerprintsFor('fixed'),
       credential_revision: await fixture.hub.credentials.currentRevision(credential.id),
       read: async () => {
         if (stage === '读取目标') await rotate();
@@ -555,6 +703,7 @@ test('Worker 接管中断的 Git 同步会结束旧接收记录，不留下仍�
   let interrupted = false;
   context.mock.method(fixture.hub.git, 'snapshot', async () => ({
     commit: 'b'.repeat(40),
+    fingerprints: fingerprintsFor('fixed'),
     read: async () => {
       if (!interrupted) {
         interrupted = true;
@@ -601,6 +750,7 @@ test('Git 同提交同步不复用临时失败或过期扫描规则的接收证�
     branch: (branch) => fixture.hub.git.branch(branch),
     snapshot: async () => ({
       commit: '1'.repeat(40),
+      fingerprints: fingerprintsFor('fixed'),
       close: () => Promise.resolve(),
       read: async () => {
         reads++;
@@ -662,6 +812,8 @@ test('Git 重验已发布的相同内容不产生待提交事项，内容或来�
   let text = '已发布的内容';
   context.mock.method(f.hub.git, 'snapshot', async () => ({
     commit,
+    // 不同 Git 树可归一化为相同的版本内容；策略变更时树本身不变。
+    fingerprints: fingerprintsFor(text === '已发布的内容' ? commit : text),
     read: async () => [{ path: 'SKILL.md', bytes: skillDocument(slug, text), executable: false }],
     close: () => Promise.resolve(),
   }));
@@ -821,6 +973,7 @@ test('Git 旧规则申请仅在成功重提时失效，并发重提只创建一�
   const source = await f.create(slug, '.');
   context.mock.method(f.hub.git, 'snapshot', async () => ({
     commit: 'a'.repeat(40),
+    fingerprints: fingerprintsFor('fixed'),
     read: async () => [{ path: 'SKILL.md', bytes: skillDocument(slug), executable: false }],
     close: () => Promise.resolve(),
   }));
@@ -1014,6 +1167,7 @@ test('Git 读取目标期间封禁会在扫描前拒绝，解封后同一固定�
   let blockOnRead = true;
   context.mock.method(f.hub.git, 'snapshot', async () => ({
     commit: 'a'.repeat(40),
+    fingerprints: fingerprintsFor('fixed'),
     read: async () => {
       if (blockOnRead) {
         blockOnRead = false;
@@ -1070,6 +1224,7 @@ test('连续轮询封禁目标只保留一次拒绝，不误用旧成功或阻�
   const reads: string[] = [];
   context.mock.method(f.hub.git, 'snapshot', async () => ({
     commit: 'a'.repeat(40),
+    fingerprints: fingerprintsFor('fixed'),
     read: async (path: string) => {
       reads.push(path);
       return [{ path: 'SKILL.md', bytes: skillDocument(path), executable: false }];
@@ -1125,6 +1280,7 @@ test('Git 独立重扫不随来源同步取消，重试仍扫描原提交复用�
   let commit = 'a'.repeat(40);
   context.mock.method(f.hub.git, 'snapshot', async () => ({
     commit,
+    fingerprints: fingerprintsFor('fixed'),
     read: async () => [
       { path: 'SKILL.md', bytes: skillDocument('fixed-rescan'), executable: false },
     ],

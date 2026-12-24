@@ -31,7 +31,6 @@ export interface SyncTargetResult {
   state: IntakeState;
   version_id?: string | null;
   error_code?: string | null;
-  /** 命中同来源修订、同提交、同规则集的既有接收记录时置 true。 */
   reused?: boolean;
 }
 

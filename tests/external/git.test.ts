@@ -53,6 +53,24 @@ test('真实 SSH 凭据固定主机公钥后拉取提交，按 Git 对象保留�
   }
 });
 
+test('Git 指纹只覆盖登记的目录或文件，其他路径变化只影响根目标', async (context) => {
+  const { git, url } = await repository();
+  const snapshots = [];
+  for (const branch of ['main', 'invalid-utf8']) {
+    const snapshot = await git.snapshot({ canonical_url: url, branch, credential_ref: 'fixture' });
+    context.after(() => snapshot.close());
+    const targets = await snapshot.fingerprints(['scripts', 'SKILL.md', 'missing']);
+    assert.deepEqual([...targets.keys()].sort(), ['SKILL.md', 'scripts']);
+    const nested = await snapshot.fingerprints(['scripts/check.sh']);
+    assert(nested.has('scripts/check.sh'));
+    const root = await snapshot.fingerprints(['.']);
+    snapshots.push({ targets, nested, root: root.get('.') });
+  }
+  assert.deepEqual(snapshots[0].targets, snapshots[1].targets);
+  assert.deepEqual(snapshots[0].nested, snapshots[1].nested);
+  assert.notEqual(snapshots[0].root, snapshots[1].root);
+});
+
 test('真实 Git 对象中的非法 UTF-8 路径被拒绝，不替换为其他文件名', async () => {
   const { git, url } = await repository();
   const snapshot = await git.snapshot({

@@ -34,8 +34,8 @@ export class IntakeProcessor {
    * （409/`VERSION_CONTENT_CONFLICT`）；命中已撤销版本（409/`VERSION_REVOKED`）；无可扫描
    * 内容（409/`NO_CONTENT`）。
    *
-   * 副作用：新建 `versions`（`unreleased`）与 `scans`、把接收置为 `ready`、更新绑定的
-   * `last_intake_id`、审计 `intake.<state>`（无差别记录 `requested_by`），并 await
+   * 副作用：新建 `versions`（`unreleased`）与 `scans`、把接收置为 `ready`、
+   * 审计 `intake.<state>`（无差别记录 `requested_by`），并 await
    * `onReady` 通知——它位于同一事务内，失败会连带回滚提交。
    * @param provided - 调用方已持有的规范化文件；省略时回退读取 `intake.payload_ref` 快照
    * @param checkSourceCredential - 在版本写入事务内复核 Git 快照绑定的凭据修订
@@ -110,25 +110,25 @@ export class IntakeProcessor {
         fail(409, 'SOURCE_CONFIG_CHANGED', '来源配置已变化');
       if (intake.source_generation && source.generation !== intake.source_generation)
         fail(409, 'SOURCE_GENERATION_CHANGED', '较新的同步已开始');
+      const candidates =
+        job.kind === 'rescan' ? [] : await this.context.store.where('versions', 'asset_id', a.id);
       let version =
         job.kind === 'rescan'
           ? await this.context.store.get('versions', job.input.version_id)
-          : (await this.context.store.where('versions', 'asset_id', a.id)).find(
-              (v) => v.version_label === intake.version_label,
-            );
+          : candidates.find((v) => v.version_label === intake.version_label);
       if (job.kind === 'rescan' && (!version || version.asset_id !== a.id))
         fail(409, 'INTAKE_MISMATCH', '重扫目标与接收记录不匹配');
       if (version && version.content_digest !== inspected.content_digest)
         fail(409, 'VERSION_CONTENT_CONFLICT', '固定版本已存在不同内容');
       if (!version && intake.binding_id)
-        version = (await this.context.store.all('versions'))
-          .filter(
-            (v) =>
-              v.asset_id === a.id &&
-              v.content_digest === inspected.content_digest &&
-              v.availability !== 'revoked',
+        for (const candidate of candidates) {
+          if (
+            candidate.content_digest === inspected.content_digest &&
+            candidate.availability !== 'revoked' &&
+            (!version || candidate.created_at > version.created_at)
           )
-          .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+            version = candidate;
+        }
       if (!version)
         version = await this.context.store.insert('versions', {
           id: randomUUID(),
@@ -173,10 +173,6 @@ export class IntakeProcessor {
         error_code: null,
         finished_at: now(),
       });
-      if (intake.binding_id) {
-        const b = (await this.context.store.get('bindings', intake.binding_id))!;
-        await this.context.store.put('bindings', { ...b, last_intake_id: intake.id });
-      }
       await this.context.store.audit(
         'system',
         'intake.' + result.state,

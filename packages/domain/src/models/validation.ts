@@ -446,6 +446,7 @@ const schemas = {
     origin_ref: text.optional(),
     origin_commit: text.optional(),
     origin_path: text.optional(),
+    git_fingerprint: hash.nullish(),
     version_id: id.nullish(),
     content_digest: digest.nullish(),
     scan_run_id: id.nullish(),

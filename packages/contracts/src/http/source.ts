@@ -72,8 +72,8 @@ export interface SourceTargetResponse extends Policy {
 }
 
 /**
- * 一次来源同步中单个目标的处理结果。`reused` 为真表示复用了同提交、同来源修订、
- * 同规则集且已终结的既有导入，不会重复生成版本。
+ * 一次来源同步中单个目标的处理结果。`reused` 为真表示目标、来源配置和扫描规则未变，
+ * 沿用上次接收记录；该记录的原始提交可能早于本次同步。
  */
 export interface SourceSyncTargetResponse {
   id: string;

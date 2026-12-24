@@ -1,5 +1,6 @@
 import type { GitSourceRecord } from '@capability-hub/domain/models';
 import type { ContentFile } from '@capability-hub/domain/content';
+import { sha256 } from '@capability-hub/domain/canonical';
 import { fail, HubError } from '@capability-hub/domain/errors';
 import { executableText } from '@capability-hub/domain/files';
 import { safePath } from '@capability-hub/domain/paths';
@@ -29,6 +30,15 @@ export interface GitRepositoryOptions {
   privateGitHosts: readonly string[];
 }
 const shellQuote = (v: string) => "'" + v.replaceAll("'", "'\\''") + "'";
+
+function treeEntries(records: Buffer) {
+  try {
+    const decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(records);
+    return decoded.split('\0').filter(Boolean);
+  } catch {
+    fail(422, 'GIT_PATH_ENCODING', 'Git 文件路径必须采用有效 UTF-8 编码');
+  }
+}
 
 /**
  * `GitRepository` 端口的实现：用受控参数调用系统 `/usr/bin/git` 生成单提交快照。
@@ -323,18 +333,28 @@ export class GitRepositoryAdapter implements GitRepository {
       return {
         commit,
         ...(personalRevision !== undefined ? { credential_revision: personalRevision } : {}),
-        read: async (path: string, kind: string) => {
+        fingerprints: async (paths) => {
+          // 非递归列出精确目标。目录项的树 ID 已覆盖所有子目录，不需要拉取父提交。
           const records = await this.runGit(
-            ['ls-tree', '-rz', '--full-tree', commit, '--', path === '.' ? '.' : path],
+            ['ls-tree', '-z', '--full-tree', commit, '--', ...paths],
             dir,
           );
-          let decoded: string;
-          try {
-            decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(records);
-          } catch {
-            fail(422, 'GIT_PATH_ENCODING', 'Git 文件路径必须采用有效 UTF-8 编码');
+          // 根目录不能与其他目标共存；其直接子项共同标识整棵树。
+          if (paths.includes('.')) return new Map([['.', sha256(records)]]);
+          const fingerprints = new Map<string, string>();
+          for (const entry of treeEntries(records)) {
+            const separator = entry.indexOf('\t');
+            if (separator < 0) fail(422, 'GIT_TREE', '无法解析提交树');
+            fingerprints.set(entry.slice(separator + 1), sha256(entry));
           }
-          const entries = decoded.split('\0').filter(Boolean);
+          return fingerprints;
+        },
+        read: async (path: string, kind: string) => {
+          const records = await this.runGit(
+            ['ls-tree', '-rz', '--full-tree', commit, '--', path],
+            dir,
+          );
+          const entries = treeEntries(records);
           const files: ContentFile[] = [];
           let total = 0;
           for (const entry of entries) {

@@ -50,6 +50,8 @@ export interface IntakeRecord {
   origin_ref?: string;
   origin_commit?: string;
   origin_path?: string;
+  /** Git 目标指纹。null 表示路径不存在，旧记录没有此字段。 */
+  git_fingerprint?: string | null;
   /** 处理后产出的版本；为空表示尚未进入版本表。 */
   version_id?: string | null;
   content_digest?: string | null;

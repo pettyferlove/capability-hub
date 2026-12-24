@@ -1,4 +1,9 @@
-import type { GitSourceRecord, JobRecord, SyncTargetResult } from '@capability-hub/domain/models';
+import type {
+  GitSourceRecord,
+  IntakeRecord,
+  JobRecord,
+  SyncTargetResult,
+} from '@capability-hub/domain/models';
 import { contentScanRuleset } from '@capability-hub/domain/content';
 import { fail, HubError, notFound } from '@capability-hub/domain/errors';
 import { randomUUID } from 'node:crypto';
@@ -17,7 +22,7 @@ const gitAuthenticationErrors = new Set([
   'SSH_CREDENTIAL_REQUIRED',
 ]);
 
-/** 只有由固定提交、目标配置及扫描规则决定的失败才是可复用证据。 */
+/** 只有由目标内容、配置及扫描规则决定的失败才是可复用证据。 */
 const contentFailures: Record<string, true> = {
   TARGET_MISSING: true,
   GIT_PATH_ENCODING: true,
@@ -44,6 +49,16 @@ const contentFailures: Record<string, true> = {
   MCP_OPTIONS: true,
   MUTABLE_VERSION: true,
 };
+
+function reusableResult(intake: IntakeRecord, blocked: boolean) {
+  if (blocked) return intake.state === 'failed' && intake.error_code === 'ASSET_BLOCKED';
+  return (
+    intake.state === 'ready' ||
+    (intake.state === 'failed' &&
+      !intake.retryable &&
+      Object.hasOwn(contentFailures, intake.error_code ?? ''))
+  );
+}
 
 /** 凭据状态决定本次读取是否有效，不能作为提交内容的失败证据复用。 */
 function invalidatesGitSnapshot(code: string | null | undefined) {
@@ -96,9 +111,9 @@ export class SourceSyncService {
   }
   /**
    * 执行 `source_sync` 作业：固定 Git 提交与凭据修订后，对冻结时启用的每个目标
-   * 生成接收证据。可安全重试——同提交、同来源 revision、同规则集（
-   * `contentScanRuleset`）的成功接收或确定的内容失败可复用（`reused: true`）。封禁目标
-   * 不读取内容，只复用同一快照的封禁拒绝。所有写入都经 {@link JobQueue.withLease} 完成，
+   * 核对目标指纹。目标、来源修订和扫描规则未变时，复用上次成功接收或确定的内容失败
+   * （`reused: true`），不因其他目标的提交而重扫。封禁目标
+   * 不读取内容，只复用目标未变的封禁拒绝。所有写入都经 {@link JobQueue.withLease} 完成，
    * 租约丢失 → 409 `LEASE_LOST`。前置条件不满足 → 409 `SOURCE_CONFIG_CHANGED`
    * （来源暂停/封锁或 revision 与作业输入不符）或 409 `JOB_INPUT_INVALID`（缺
    * `requested_by`）；同步途中凭据 revision 与 snapshot 不一致 → 409
@@ -119,8 +134,8 @@ export class SourceSyncService {
     )
       fail(409, 'SOURCE_CONFIG_CHANGED', '来源配置已变化');
     if (!job.input.requested_by) fail(409, 'JOB_INPUT_INVALID', '同步作业缺少发起人');
-    const frozen = (await this.store.all('bindings')).filter(
-      (b) => b.source_id === source.id && !b.retired_at && b.enabled,
+    const frozen = (await this.store.where('bindings', 'source_id', source.id)).filter(
+      (b) => !b.retired_at && b.enabled,
     );
     let snapshot: Awaited<ReturnType<typeof this.git.snapshot>> | undefined;
     try {
@@ -134,6 +149,7 @@ export class SourceSyncService {
           fail(409, 'CREDENTIAL_CHANGED', 'Git 凭据已变化，请重新同步');
       };
       const commit = snapshot.commit;
+      const fingerprints = await snapshot.fingerprints(frozen.map(({ path }) => path));
       const generation = await this.jobs.withLease(job, async () => {
         await checkCredential();
         const latest = await this.getSourceRecord(source.id);
@@ -155,24 +171,31 @@ export class SourceSyncService {
       });
       const results: SyncTargetResult[] = [];
       for (const binding of frozen) {
+        const fingerprint = fingerprints.get(binding.path) ?? null;
         const { intake, kind, reused } = await this.jobs.withLease(job, async () => {
           await checkCredential();
           const asset = await this.assets.getAsset(binding.asset_id);
           const blocked = asset.lifecycle === 'blocked';
-          const repeated = (await this.store.where('intakes', 'asset_id', asset.id)).find(
-            (i) =>
-              i.binding_id === binding.id &&
-              i.source_revision === source.revision &&
-              i.origin_commit === commit &&
-              i.processing_ruleset === contentScanRuleset &&
-              (blocked
-                ? i.state === 'failed' && i.error_code === 'ASSET_BLOCKED'
-                : i.state === 'ready' ||
-                  (i.state === 'failed' &&
-                    !i.retryable &&
-                    Object.hasOwn(contentFailures, i.error_code ?? ''))),
-          );
-          if (repeated) return { intake: repeated, kind: asset.kind, reused: true };
+          // 只比较最近一次接收。回退到历史内容、删除后恢复都属于变化。
+          const previous = await this.store.get('intakes', binding.last_intake_id);
+          if (
+            previous?.binding_id === binding.id &&
+            previous.source_revision === source.revision &&
+            previous.processing_ruleset === contentScanRuleset &&
+            (previous.git_fingerprint === undefined
+              ? previous.origin_commit === commit
+              : previous.git_fingerprint === fingerprint) &&
+            reusableResult(previous, blocked)
+          ) {
+            if (previous.git_fingerprint === undefined)
+              await this.store.put('intakes', { ...previous, git_fingerprint: fingerprint });
+            return { intake: previous, kind: asset.kind, reused: true };
+          }
+          const current = await this.getSourceRecord(source.id);
+          if (current.revision !== source.revision)
+            fail(409, 'SOURCE_CONFIG_CHANGED', '来源配置已变化');
+          if (current.generation !== generation)
+            fail(409, 'SOURCE_GENERATION_CHANGED', '较新的同步已开始');
           const now = new Date().toISOString();
           const created = await this.store.insert('intakes', {
             id: randomUUID(),
@@ -184,6 +207,7 @@ export class SourceSyncService {
             origin_ref: source.branch,
             origin_commit: commit,
             origin_path: binding.path,
+            git_fingerprint: fingerprint,
             source_revision: source.revision,
             source_generation: generation,
             version_label: `git.${commit}.s${source.id}.r${source.revision}`,
@@ -199,6 +223,7 @@ export class SourceSyncService {
               finished_at: now,
             }),
           });
+          await this.store.put('bindings', { ...binding, last_intake_id: created.id });
           return { intake: created, kind: asset.kind, reused: false };
         });
         if (reused || intake.state === 'failed') {
@@ -267,6 +292,8 @@ export class SourceSyncService {
         await checkCredential();
         if (current.revision !== source.revision)
           fail(409, 'SOURCE_CONFIG_CHANGED', '来源配置已变化');
+        if (current.generation !== generation)
+          fail(409, 'SOURCE_GENERATION_CHANGED', '较新的同步已开始');
         await this.store.put('sources', {
           ...current,
           state: 'active',
@@ -274,11 +301,10 @@ export class SourceSyncService {
           last_error_code: null,
           next_poll_at: Date.now() + 300000,
         });
-        for (const result of results) {
-          const asset = await this.assets.getAsset(
-            frozen.find((b) => b.id === result.binding_id)!.asset_id,
-          );
-          if (result.error_code === 'TARGET_MISSING')
+        for (const [index, result] of results.entries()) {
+          if (result.error_code && result.error_code !== 'TARGET_MISSING') continue;
+          const asset = await this.assets.getAsset(frozen[index].asset_id);
+          if (result.error_code === 'TARGET_MISSING' && !asset.source_missing_at)
             await this.store.put('assets', {
               ...asset,
               source_missing_at: new Date().toISOString(),
